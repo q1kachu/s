@@ -1172,8 +1172,7 @@ local function careStep()
 end
 
 -- ==================================================================
--- PET PEN SYSTEM (PetFarm-style: neon fusion, purge trash,
--- remove age-6 pets, refill priority)
+-- PET PEN SYSTEM (Priorita: 1. NEON, 2. NORMAL, 3. EGGS, 4. NAKUP EGGS)
 -- ==================================================================
 local penPrioritySet = {}
 for _, v in ipairs(GC.PEN_PRIORITY_EGGS) do
@@ -1281,8 +1280,9 @@ local function penPurgeTrash()
 	for uniqueId, _ in pairs(activePets) do
 		local pet = petsInv[uniqueId]
 		if type(pet) == "table" and pet.id and type(pet.properties) == "table" then
-			local isNeon = pet.properties.neon == true
 			local cleanName = string.lower(tostring(pet.id))
+			local age = tonumber(pet.properties.age) or 0
+			local isAllowedPet = (not isTemporary(pet.id)) and (age < GC.MAX_PET_AGE)
 			local isTrash
 			if GC.CRYSTAL_MODE then
 				if cleanName == string.lower(GC.PEN_CRACKED_EGG) then
@@ -1296,7 +1296,7 @@ local function penPurgeTrash()
 					end
 				end
 			else
-				isTrash = not isNeon and not penPrioritySet[cleanName]
+				isTrash = not isAllowedPet and not penPrioritySet[cleanName]
 			end
 			if isTrash then
 				say("Purging from pen: " .. prettyKind(pet.id), "info")
@@ -1312,7 +1312,7 @@ end
 local function penBuyOneEgg()
 	local tickets = penTickets()
 
-	-- 1) recycler egg s tikety (pokud nejsou v Crystal režimu a tikety jsou nad rezervou)
+	-- Recycler egg za tikety (pokud nejsou v Crystal režimu a tikety jsou nad rezervou)
 	if GC.PEN_USE_RECYCLER_FIRST and not GC.CRYSTAL_MODE and tickets > GC.PEN_TICKET_RESERVE then
 		say("Buying a recycler egg with tickets (" .. tickets .. " left)", "info")
 		local before = #itemsOf("pets", nil)
@@ -1327,7 +1327,7 @@ local function penBuyOneEgg()
 		say("Recycler purchase failed, falling back to cracked egg", "warn")
 	end
 
-	-- 2) cracked egg za Bucks
+	-- Cracked egg za Bucks
 	if canAfford(GC.PEN_CRACKED_PRICE) then
 		say("Buying a Cracked Egg (" .. GC.PEN_CRACKED_PRICE .. " Bucks)", "info")
 		local before = #itemsOf("pets", nil)
@@ -1363,41 +1363,120 @@ local function penAddPriorityPets(snapshot)
 	local addedSet = {}
 	local crystalOnly = GC.CRYSTAL_MODE
 
-	-- Priority 1: NEON mazlíčci pod age 6
-	for uniqueId, petData in pairs(data.inventory.pets) do
+	local function canAddCandidate(uniqueId, petData)
+		if type(petData) ~= "table" or inPen[uniqueId] or isEquipped(uniqueId) or addedSet[uniqueId] or added >= slotsOpen then
+			return false
+		end
+		if isTemporary(petData.id) then
+			return false
+		end
 		local props = type(petData.properties) == "table" and petData.properties or {}
 		local petAge = tonumber(props.age) or 0
-		if not crystalOnly and props.neon == true and petAge < 6
-			and not inPen[uniqueId] and not isEquipped(uniqueId)
-			and added < slotsOpen and not addedSet[uniqueId] then
-			penAddPet(uniqueId)
-			say("Added NEON to pen: " .. prettyKind(petData.id) .. " (Age " .. petAge .. ")", "ok")
+		return petAge < GC.MAX_PET_AGE
+	end
+
+	local function tryInsert(uniqueId, petData, tag)
+		local props = type(petData.properties) == "table" and petData.properties or {}
+		local petAge = tonumber(props.age) or 0
+		if penAddPet(uniqueId) then
+			say("Added " .. tag .. " to pen: " .. prettyKind(petData.id) .. " (Age " .. petAge .. ")", "ok")
 			added += 1
 			addedSet[uniqueId] = true
 			inPen[uniqueId] = true
 			task.wait(0.6)
+			return true
 		end
+		return false
 	end
 
-	-- Priority 2: prioritní mazlíčci / vajíčka v pořadí seznamu
-	for _, eggName in ipairs(crystalOnly and { GC.PEN_CRACKED_EGG } or GC.PEN_PRIORITY_EGGS) do
+	if crystalOnly then
+		for uniqueId, petData in pairs(data.inventory.pets) do
+			if string.lower(tostring(petData.id or "")) == string.lower(GC.PEN_CRACKED_EGG) and canAddCandidate(uniqueId, petData) then
+				tryInsert(uniqueId, petData, "EGG")
+			end
+		end
+	else
+		-- 1. NEON mazlíčci (ne-egg, neon == true, age < MAX_PET_AGE)
+		local neonCandidates = {}
 		for uniqueId, petData in pairs(data.inventory.pets) do
 			local props = type(petData.properties) == "table" and petData.properties or {}
-			local petAge = tonumber(props.age) or 0
-			if string.lower(tostring(petData.id or "")) == string.lower(tostring(eggName)) and petAge < 6
-				and not inPen[uniqueId] and not isEquipped(uniqueId)
-				and added < slotsOpen and not addedSet[uniqueId] then
-				penAddPet(uniqueId)
-				say("Added PRIORITY to pen: " .. prettyKind(petData.id) .. " (Age " .. petAge .. ")", "ok")
-				added += 1
-				addedSet[uniqueId] = true
-				inPen[uniqueId] = true
-				task.wait(0.6)
+			if not isEgg(petData.id) and props.neon == true and canAddCandidate(uniqueId, petData) then
+				table.insert(neonCandidates, {
+					unique = uniqueId,
+					data = petData,
+					age = tonumber(props.age) or 0,
+				})
+			end
+		end
+		table.sort(neonCandidates, function(a, b)
+			if a.age ~= b.age then
+				return a.age < b.age
+			end
+			return tostring(a.unique) < tostring(b.unique)
+		end)
+		for _, cand in ipairs(neonCandidates) do
+			if added >= slotsOpen then
+				break
+			end
+			tryInsert(cand.unique, cand.data, "NEON")
+		end
+
+		-- 2. NORMAL mazlíčci (ne-egg, ne-neon, age < MAX_PET_AGE)
+		if added < slotsOpen then
+			local normalCandidates = {}
+			for uniqueId, petData in pairs(data.inventory.pets) do
+				local props = type(petData.properties) == "table" and petData.properties or {}
+				if not isEgg(petData.id) and props.neon ~= true and canAddCandidate(uniqueId, petData) then
+					table.insert(normalCandidates, {
+						unique = uniqueId,
+						data = petData,
+						age = tonumber(props.age) or 0,
+					})
+				end
+			end
+			table.sort(normalCandidates, function(a, b)
+				if a.age ~= b.age then
+					return a.age < b.age
+				end
+				return tostring(a.unique) < tostring(b.unique)
+			end)
+			for _, cand in ipairs(normalCandidates) do
+				if added >= slotsOpen then
+					break
+				end
+				tryInsert(cand.unique, cand.data, "NORMAL")
+			end
+		end
+
+		-- 3. EGGS v inventáři (nejdřív z PEN_PRIORITY_EGGS, pak ostatní vajíčka)
+		if added < slotsOpen then
+			for _, eggName in ipairs(GC.PEN_PRIORITY_EGGS) do
+				if added >= slotsOpen then
+					break
+				end
+				for uniqueId, petData in pairs(data.inventory.pets) do
+					if string.lower(tostring(petData.id or "")) == string.lower(tostring(eggName)) and canAddCandidate(uniqueId, petData) then
+						tryInsert(uniqueId, petData, "EGG")
+						if added >= slotsOpen then
+							break
+						end
+					end
+				end
+			end
+		end
+		if added < slotsOpen then
+			for uniqueId, petData in pairs(data.inventory.pets) do
+				if added >= slotsOpen then
+					break
+				end
+				if isEgg(petData.id) and canAddCandidate(uniqueId, petData) then
+					tryInsert(uniqueId, petData, "EGG")
+				end
 			end
 		end
 	end
 
-	-- Priority 3: automatický nákup vajíček do volných slotů
+	-- 4. NAKUP EGGS do zbývajících volných slotů
 	while added < slotsOpen and running and GC.PEN_ENABLED do
 		local eggKind = penBuyOneEgg()
 		if not eggKind then
@@ -1413,17 +1492,9 @@ local function penAddPriorityPets(snapshot)
 
 		local foundEgg = false
 		for uniqueId, petData in pairs(newData.inventory.pets) do
-			local props = type(petData.properties) == "table" and petData.properties or {}
-			local petAge = tonumber(props.age) or 0
-			if string.lower(tostring(petData.id or "")) == string.lower(tostring(eggKind)) and petAge < 6
-				and not inPen[uniqueId] and not isEquipped(uniqueId) and not addedSet[uniqueId] then
-				penAddPet(uniqueId)
-				say("Added PURCHASED " .. prettyKind(eggKind) .. " to pen", "ok")
-				added += 1
-				addedSet[uniqueId] = true
-				inPen[uniqueId] = true
+			if string.lower(tostring(petData.id or "")) == string.lower(tostring(eggKind)) and canAddCandidate(uniqueId, petData) then
+				tryInsert(uniqueId, petData, "BOUGHT_EGG")
 				foundEgg = true
-				task.wait(0.6)
 				break
 			end
 		end
@@ -1433,23 +1504,14 @@ local function penAddPriorityPets(snapshot)
 		end
 	end
 
-	-- Priority 4 (CRYSTAL režim): fallback na ant / mouse z inventáře
+	-- Fallback pro CRYSTAL režim, pokud nejsou Bucks na cracked egg
 	if crystalOnly and added < slotsOpen and running and GC.PEN_ENABLED then
 		local fbData = getPlayerData()
 		local fbPets = fbData and fbData.inventory and fbData.inventory.pets or {}
 		for _, eggName in ipairs(GC.CRYSTAL_PEN_FALLBACK) do
 			for uniqueId, petData in pairs(fbPets) do
-				local props = type(petData.properties) == "table" and petData.properties or {}
-				local petAge = tonumber(props.age) or 0
-				if string.lower(tostring(petData.id or "")) == string.lower(tostring(eggName)) and petAge < 6
-					and not inPen[uniqueId] and not isEquipped(uniqueId)
-					and added < slotsOpen and not addedSet[uniqueId] then
-					penAddPet(uniqueId)
-					say("No Bucks for cracked egg - added " .. prettyKind(petData.id) .. " to pen", "ok")
-					added += 1
-					addedSet[uniqueId] = true
-					inPen[uniqueId] = true
-					task.wait(0.6)
+				if string.lower(tostring(petData.id or "")) == string.lower(tostring(eggName)) and canAddCandidate(uniqueId, petData) then
+					tryInsert(uniqueId, petData, "FALLBACK")
 				end
 			end
 		end
@@ -1460,7 +1522,7 @@ local function penAddPriorityPets(snapshot)
 end
 
 local function startPenFiller()
-	say("Pet Pen started (PetFarm-style cycles)", "ok")
+	say("Pet Pen started (NEON -> NORMAL -> EGGS -> BUY EGGS)", "ok")
 	while running and GC.PEN_ENABLED do
 		local snapshot = penSnapshot()
 		setPenGoal(string.format("Pet Pen %d/%d  (tickets %d, bucks %d)",
@@ -1479,21 +1541,21 @@ local function startPenFiller()
 			task.wait(5)
 		end
 
-		-- 2. Vyčištění penu od neprioritních mazlíčků
+		-- 2. Vyčištění penu od neprioritních věcí
 		penPurgeTrash()
 		task.wait(2)
 
-		-- 3. Odebrání dospělých (age 6+) mazlíčků z penu
+		-- 3. Odebrání dospělých (age >= MAX_PET_AGE) mazlíčků z penu
 		snapshot = penSnapshot()
 		for _, pet in ipairs(snapshot) do
-			if pet.age >= 6 then
+			if pet.age >= GC.MAX_PET_AGE then
 				say("Removing aged pet from pen: " .. prettyKind(pet.name) .. " (Age " .. pet.age .. ")", "info")
 				penRemovePet(pet.unique_id)
 				task.wait(0.7)
 			end
 		end
 
-		-- 4. Doplnění prázdných slotů
+		-- 4. Doplnění prázdných slotů podle priority NEON -> NORMAL -> EGGS -> NAKUP EGGS
 		task.wait(2)
 		snapshot = penSnapshot()
 		penAddPriorityPets(snapshot)
