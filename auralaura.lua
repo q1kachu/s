@@ -29,6 +29,7 @@ GC.EGG_ID = "cracked_egg"
 GC.EGG_PRICE = 350
 GC.MAX_PET_AGE = 6
 GC.AUTO_BUY_EGG = true
+GC.LOCK_SINGLE_PET_FOREVER = true -- drzi jednoho peta i po max age, dokud je v inventari
 
 -- Pet Pen konfigurace
 GC.PEN_ENABLED = true
@@ -301,6 +302,18 @@ local function itemsOf(category, wanted)
 	return list
 end
 
+local function findPetByUnique(unique)
+	if not unique then
+		return nil
+	end
+	for _, pet in ipairs(itemsOf("pets", nil)) do
+		if pet.unique == unique then
+			return pet
+		end
+	end
+	return nil
+end
+
 local function firstOf(category, ids)
 	for _, id in ipairs(ids) do
 		local found = itemsOf(category, { [id] = true })[1]
@@ -427,9 +440,15 @@ local function unanchorEggModel()
 	end
 end
 
+local sessionPet = nil
+
 local buyingMainEgg = false
 local function autoBuyEggIfNeeded()
 	if not GC.AUTO_BUY_EGG then
+		return false
+	end
+	-- Pokud uz mame zamceneho peta v inventari, nekupujeme nove vajicko a nemenime peta
+	if sessionPet and findPetByUnique(sessionPet.unique) then
 		return false
 	end
 	if not allPetsMaxAge() then
@@ -459,8 +478,20 @@ local function autoBuyEggIfNeeded()
 	return ok
 end
 
-local sessionPet = nil
 local function choosePet()
+	-- Pokud uz mame zvoleneho peta a porad je v inventari, nikdy ho nezmenime
+	if sessionPet then
+		local existing = findPetByUnique(sessionPet.unique)
+		if existing then
+			sessionPet.kind = existing.id
+			if GC.LOCK_SINGLE_PET_FOREVER or getPetAge(existing) < GC.MAX_PET_AGE then
+				return sessionPet
+			end
+		end
+		-- Vybrany pet uz v inventari neni (napr. byl pouzit/vymenen) -> vybere se novy jednou
+		sessionPet = nil
+	end
+
 	local maxAge = allPetsMaxAge()
 	local egg = findEgg()
 
@@ -486,17 +517,22 @@ local function choosePet()
 
 	if lowestPet then
 		sessionPet = lowestPet
+		say("Locked single farm pet: " .. prettyKind(sessionPet.kind), "info")
 		return sessionPet
 	end
 
 	-- 2. Az kdyz jsou vsichni reali peti na max age, otevirame vajicko mimo pen
 	if maxAge and egg then
 		sessionPet = { unique = egg.unique, kind = egg.id }
+		say("Locked single farm egg: " .. prettyKind(sessionPet.kind), "info")
 		return sessionPet
 	end
 
 	-- 3. Fallback kdyz nemame zadneho peta pod max age ani vajicko
 	sessionPet = anyMaxPet or egg
+	if sessionPet then
+		say("Locked single farm pet: " .. prettyKind(sessionPet.kind), "info")
+	end
 	return sessionPet
 end
 
